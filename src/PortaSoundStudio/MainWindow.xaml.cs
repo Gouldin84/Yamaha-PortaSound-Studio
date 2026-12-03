@@ -63,6 +63,57 @@ namespace PSS790Player
             if (Width > workArea.Width) Width = Math.Max(MinWidth, workArea.Width - 16);
             if (Height > workArea.Height) Height = Math.Max(MinHeight, workArea.Height - 16);
 
+            // WebView2 ProcessFailed auto-recovery (CHANGELOG 2.8.3 claimed this, but no
+            // subscription existed): detect GPU/renderer/utility process crashes (e.g.
+            // sleep/wake transitions on handhelds like ROG Ally), log diagnostics, and
+            // reload the WebUI. Also hardens the browser so F5/Ctrl+R and the default
+            // context menu can't interrupt live MIDI streaming. Everything is guarded
+            // so a failure here can never crash the app.
+            MainBlazorWebView.BlazorWebViewInitialized += (_, args) =>
+            {
+                try
+                {
+                    var core = args.WebView.CoreWebView2;
+                    if (core == null)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+                        core.Settings.AreDefaultContextMenusEnabled = false;
+                    }
+                    catch { }
+
+                    core.ProcessFailed += (_, e) =>
+                    {
+                        try
+                        {
+                            App.WriteCrashLog(
+                                "WebView2.ProcessFailed",
+                                new Exception($"WebView2 process failed: Kind={e.ProcessFailedKind}, Reason={e.Reason}"),
+                                isFatal: false);
+                        }
+                        catch { }
+
+                        try
+                        {
+                            _ = Dispatcher.BeginInvoke(new Action(() =>
+                            {
+                                try
+                                {
+                                    args.WebView.CoreWebView2?.Reload();
+                                }
+                                catch { }
+                            }));
+                        }
+                        catch { }
+                    };
+                }
+                catch { }
+            };
+
             if (!string.IsNullOrEmpty(App.SmokeMarkerPath) || !string.IsNullOrEmpty(App.DiagMarkerPath) || !string.IsNullOrEmpty(App.ScreenshotsDirPath))
             {
                 if (!string.IsNullOrEmpty(App.SmokeMarkerPath))

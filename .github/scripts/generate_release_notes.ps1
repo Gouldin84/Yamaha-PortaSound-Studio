@@ -1,5 +1,5 @@
 param(
-    [string]$RefName = "v2.4.0"
+    [string]$RefName = "v3.1.7"
 )
 
 $tag = $RefName.TrimStart('v')

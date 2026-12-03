@@ -45,6 +45,7 @@ namespace PSS790Player.Services
         private CancellationTokenSource? _loadCts;
         private long _loadSequence;
         private volatile bool _userRequestedStop;
+        private volatile int _stopGenerationAtStop;
         private volatile bool _isDisposed;
 
         public PlaybackCoordinator(
@@ -337,6 +338,11 @@ namespace PSS790Player.Services
 
         public void Stop()
         {
+            // Silence output synchronously first: RequestStop() suppresses the
+            // filter and zeroes the position immediately, even if the transport
+            // actor is busy priming voices and StopAsync() queues behind it.
+            _devices.Player.RequestStop();
+            _stopGenerationAtStop = _devices.Player.StopGeneration;
             _userRequestedStop = true;
             lock (_stateLock)
             {
@@ -912,6 +918,16 @@ namespace PSS790Player.Services
         private void OnPlayerStateChanged(object? sender, PlaybackStateEventArgs e)
         {
             if (_isDisposed) return;
+
+            // Ignore stale snapshots: any "still playing" snapshot captured
+            // before the latest Stop() (older stop generation) — or arriving
+            // while a user-requested stop stands and Play has not been called
+            // again — must not resurrect the UI timer out of sync.
+            if (e.IsPlaying && (e.StopGeneration < Volatile.Read(ref _stopGenerationAtStop) || _userRequestedStop))
+            {
+                return;
+            }
+
             _state.Mutate(s =>
             {
                 s.IsPlaying = e.IsPlaying;

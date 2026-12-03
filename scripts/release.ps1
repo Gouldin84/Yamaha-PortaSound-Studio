@@ -36,6 +36,13 @@ if (Test-Path $readmePath) {
     Set-Content -Path $readmePath -Value $readme -NoNewline
 }
 
+$indexPath = "src\PortaSoundStudio\wwwroot\index.html"
+if (Test-Path $indexPath) {
+    $index = Get-Content $indexPath -Raw
+    $index = $index -replace '\?v=\d+\.\d+\.\d+', "?v=$Version"
+    Set-Content -Path $indexPath -Value $index -NoNewline
+}
+
 Write-Host "=== 3. Publishing Self-Contained Win-x64 to dist/ ===" -ForegroundColor Cyan
 $publishDir = ".tmp_publish"
 if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
@@ -56,7 +63,8 @@ Compress-Archive -Path "$publishDir\PSS-Studio.exe", "dist\Launch-Studio.bat", "
 Remove-Item $publishDir -Recurse -Force
 
 Write-Host "=== 4. Committing, Tagging ($tag), and Pushing ===" -ForegroundColor Cyan
-git add -A
+# Stage only the files this script bumps (never unrelated work in progress).
+git add src\PortaSoundStudio\PortaSoundStudio.csproj README.md src\PortaSoundStudio\wwwroot\index.html
 git commit -m $CommitMessage
 if ($LASTEXITCODE -ne 0) { throw "Git commit failed." }
 

@@ -24,6 +24,14 @@ namespace PSS790Player.Core
         public bool IsPaused { get; set; }
         public TimeSpan CurrentTime { get; set; }
         public TimeSpan TotalTime { get; set; }
+
+        /// <summary>
+        /// Value of <see cref="MidiPlayer.StopGeneration"/> when this snapshot was
+        /// captured. Consumers can drop snapshots whose generation predates the
+        /// latest Stop() — a stale "still playing" snapshot arriving late must
+        /// not resurrect the UI timer.
+        /// </summary>
+        public int StopGeneration { get; set; }
     }
 
     public class MidiPlayer : IDisposable
@@ -55,6 +63,11 @@ namespace PSS790Player.Core
 
         private int _stopEpoch;
         private int _playbackSessionEpoch;
+
+        // 1 = the PSS-680 full Note-Off sweep is armed: the previous Stop had an
+        // empty kill list, so the next such Stop runs the sweep. Cleared on
+        // Play/LoadMidi. The first stop only arms it (see SendPanicNoteOffInternal).
+        private int _panicSweepArmed;
 
         private readonly Dictionary<(int Channel, byte Note), int> _activeNotes = new();
         private readonly int[] _activeNoteCounts = new int[16];
@@ -104,6 +117,41 @@ namespace PSS790Player.Core
         public TimeSpan TotalDuration => CaptureStateSnapshot().TotalTime;
         public TimeSpan CurrentPosition => CaptureStateSnapshot().CurrentTime;
         public int StopGeneration => Volatile.Read(ref _stopEpoch);
+
+        /// <summary>
+        /// True once a Stop with an empty kill list has armed the PSS-680 full
+        /// Note-Off sweep, until Play/LoadMidi clears it. The first such Stop
+        /// skips the sweep; a second consecutive Stop runs it.
+        /// </summary>
+        public bool IsPanicSweepArmed => Volatile.Read(ref _panicSweepArmed) != 0;
+
+        /// <summary>
+        /// Synchronous, lock-free immediate stop: silences output and zeroes the
+        /// reported position at once, without waiting for the single-writer
+        /// transport actor (which may be busy priming voices or panic-sweeping).
+        /// The actor-queued StopAsync() still runs afterwards to stop the clock,
+        /// kill notes and reset the playback. Safe to call from the UI thread.
+        /// Play() / Seek() re-allow output before starting/moving.
+        /// </summary>
+        public void RequestStop()
+        {
+            Interlocked.Increment(ref _stopEpoch);
+            Interlocked.Increment(ref _playbackSessionEpoch);
+            ClearPrimedSetupDedup();
+            try { _progressTimer.Stop(); } catch { }
+
+            FilteringOutputDevice? filtering;
+            lock (_stateLock)
+            {
+                filtering = _filteringDevice;
+                _lastKnownPosition = TimeSpan.Zero;
+            }
+
+            // Suppress at the filter so in-flight playback ticks cannot leak
+            // further Note-Ons; no actor queue, no MIDI sends, no locks held
+            // while stopping the clock.
+            filtering?.SuppressOutput();
+        }
 
         private static bool SafeIsRunning(Playback? p)
         {
@@ -349,6 +397,7 @@ namespace PSS790Player.Core
         {
             Interlocked.Increment(ref _stopEpoch);
             Interlocked.Increment(ref _playbackSessionEpoch);
+            Volatile.Write(ref _panicSweepArmed, 0);
             ClearPrimedSetupDedup();
             int prevVolumeMask = Interlocked.Exchange(ref _dirtyVolumeMask, 0);
             StopAndDetachPlayback(disposePlayback: true, forceFullPanic: false);
@@ -451,10 +500,14 @@ namespace PSS790Player.Core
                         {
                             oldPlayback.RepeatStarted -= _repeatStartedHandler;
                         }
+                        // Authoritative stop: wait up to ~500ms for the clock to
+                        // actually stop, retry Stop() once, then dispose regardless —
+                        // a disposed playback cannot keep sounding.
                         try { oldPlayback.Stop(); } catch { }
-                        for (int i = 0; i < 20 && SafeIsRunning(oldPlayback); i++)
+                        if (!WaitForPlaybackToStop(oldPlayback, 500))
                         {
-                            Thread.Sleep(5);
+                            try { oldPlayback.Stop(); } catch { }
+                            WaitForPlaybackToStop(oldPlayback, 200);
                         }
                         oldPlayback.EventPlayed -= OnPlaybackEventPlayed;
                         Thread.Sleep(15);
@@ -462,21 +515,78 @@ namespace PSS790Player.Core
                     }
                     else
                     {
+                        // Authoritative stop: only MoveToStart() once the clock has
+                        // actually stopped, otherwise MoveToStart() races a still-
+                        // running playback and the song can keep playing/restart.
+                        bool stopped = false;
                         try
                         {
                             oldPlayback.Stop();
-                            for (int i = 0; i < 20 && SafeIsRunning(oldPlayback); i++)
+                            stopped = WaitForPlaybackToStop(oldPlayback, 500);
+                            if (!stopped)
                             {
-                                Thread.Sleep(5);
+                                try { oldPlayback.Stop(); } catch { }
+                                stopped = WaitForPlaybackToStop(oldPlayback, 200);
                             }
-                            oldPlayback.MoveToStart();
+                            if (stopped)
+                            {
+                                oldPlayback.MoveToStart();
+                            }
                         }
                         catch { }
+
+                        if (!stopped)
+                        {
+                            DetachUnstoppablePlayback(oldPlayback, oldFiltering);
+                        }
                     }
                 }
             }
 
             SendPanicNoteOffInternal(forceAllChannels: forceFullPanic);
+        }
+
+        // Polls until DryWetMidi reports the playback stopped (or the budget
+        // expires). Returns true only when SafeIsRunning is false.
+        private static bool WaitForPlaybackToStop(Playback playback, int timeoutMs)
+        {
+            int waitedMs = 0;
+            while (SafeIsRunning(playback) && waitedMs < timeoutMs)
+            {
+                Thread.Sleep(5);
+                waitedMs += 5;
+            }
+            return !SafeIsRunning(playback);
+        }
+
+        // Last resort for a playback that will not stop: detach it so no later
+        // MoveToStart()/Start() can revive it, and dispose it. Play() re-creates
+        // playback from _currentFile when _playback is null.
+        private void DetachUnstoppablePlayback(Playback playback, FilteringOutputDevice? filtering)
+        {
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_playback, playback))
+                {
+                    _playback = null;
+                }
+                if (filtering != null && ReferenceEquals(_filteringDevice, filtering))
+                {
+                    _filteringDevice = null;
+                }
+            }
+
+            if (_playbackFinishedHandler != null)
+            {
+                try { playback.Finished -= _playbackFinishedHandler; } catch { }
+            }
+            if (_repeatStartedHandler != null)
+            {
+                try { playback.RepeatStarted -= _repeatStartedHandler; } catch { }
+            }
+            try { playback.EventPlayed -= OnPlaybackEventPlayed; } catch { }
+            try { filtering?.Dispose(); } catch { }
+            try { playback.Dispose(); } catch { }
         }
 
         private void InitializePlayback()
@@ -837,6 +947,7 @@ namespace PSS790Player.Core
         private void PlayInternal()
         {
             int stopEpoch = Volatile.Read(ref _stopEpoch);
+            Volatile.Write(ref _panicSweepArmed, 0);
             bool needsInit;
             lock (_stateLock)
             {
@@ -1287,9 +1398,13 @@ namespace PSS790Player.Core
                         if (wasRunning)
                         {
                             p.Stop();
-                            for (int i = 0; i < 10 && SafeIsRunning(p); i++)
+                            // Authoritative stop: the old 10x5ms poll could return
+                            // while the clock was still running; wait up to ~500ms,
+                            // retry Stop() once, then poll briefly again.
+                            if (!WaitForPlaybackToStop(p, 500))
                             {
-                                Thread.Sleep(5);
+                                try { p.Stop(); } catch { }
+                                WaitForPlaybackToStop(p, 200);
                             }
                         }
                     }
@@ -1298,6 +1413,22 @@ namespace PSS790Player.Core
 
                 if (wasRunning)
                 {
+                    // Capture the exact pause position once, synchronously, so
+                    // later snapshots (which no longer query the stopped clock)
+                    // keep reporting where playback paused.
+                    try
+                    {
+                        var pausedPos = p.GetCurrentTime<MetricTimeSpan>();
+                        lock (_stateLock)
+                        {
+                            if (ReferenceEquals(_playback, p))
+                            {
+                                _lastKnownPosition = pausedPos;
+                            }
+                        }
+                    }
+                    catch { }
+
                     // Kill active sounding notes without resetting Pitch Bend / Modulation so Resume stays expressive
                     SendActiveNotesOffFast();
                     NotifyState();
@@ -1311,8 +1442,9 @@ namespace PSS790Player.Core
 
         private void StopInternal()
         {
-            Interlocked.Increment(ref _stopEpoch);
-            Interlocked.Increment(ref _playbackSessionEpoch);
+            // Silence output and zero the reported position synchronously first;
+            // the actor-queued detach below then stops the clock for real.
+            RequestStop();
             StopAndDetachPlayback(disposePlayback: false, forceFullPanic: true);
             NotifyState();
         }
@@ -1725,7 +1857,14 @@ namespace PSS790Player.Core
             }
         }
 
-        public void SendPanicNoteOff() => _actor.Invoke(() => SendPanicNoteOffInternal(forceAllChannels: true));
+        public void SendPanicNoteOff() => _actor.Invoke(() =>
+        {
+            // An explicit panic request is a deliberate full sweep (e.g. after
+            // SysEx): pre-arm it so it runs immediately instead of waiting for
+            // a repeat Stop.
+            Volatile.Write(ref _panicSweepArmed, 1);
+            SendPanicNoteOffInternal(forceAllChannels: true);
+        });
 
         private void SendPanicNoteOffInternal(bool forceAllChannels)
         {
@@ -1874,8 +2013,18 @@ namespace PSS790Player.Core
                         catch { }
                     }
 
-                    // 3. Fallback idle Panic sweep for PSS-680 hardware when user clicks Stop a second time with empty killSet
-                    if (is680 && forceAllChannels && orderedKillList.Count == 0 && target is OutputDevice && !_isDisposed)
+                    // 3. Fallback idle Panic sweep for PSS-680 hardware when user clicks Stop a second time with empty killSet.
+                    // The sweep is ~1300 Note-Offs paced on the actor thread, so it runs only on a repeat stop:
+                    // the first stop with an empty kill list skips it and arms _panicSweepArmed instead.
+                    bool sweepEligible = is680 && forceAllChannels && orderedKillList.Count == 0 && !_isDisposed;
+                    bool sweepArmed = Volatile.Read(ref _panicSweepArmed) != 0;
+                    if (sweepEligible && !sweepArmed)
+                    {
+                        Volatile.Write(ref _panicSweepArmed, 1);
+                    }
+                    bool runSweep = sweepEligible && sweepArmed && target is OutputDevice;
+
+                    if (runSweep)
                     {
                         int stickyChannels = Interlocked.Exchange(ref _stickyPss680ChannelMask, 0);
                         int melodicMask = (stickyChannels != 0 ? stickyChannels : 0x7FFF) & 0x7FFF;
@@ -1905,6 +2054,12 @@ namespace PSS790Player.Core
                                 catch { }
                             }
                         }
+                        shouldDrainHardware = isHardwarePort;
+                    }
+                    else if (sweepEligible && !sweepArmed)
+                    {
+                        // First stop: sweep skipped, but the section-1 controller
+                        // cleanup above still went out — drain it as before.
                         shouldDrainHardware = isHardwarePort;
                     }
                     else if (isHardwarePort && txPackets > 0 && !_isDisposed)
@@ -2011,12 +2166,21 @@ namespace PSS790Player.Core
                 try
                 {
                     isPlaying = SafeIsRunning(p);
-                    currentPos = p.GetCurrentTime<MetricTimeSpan>();
-                    lock (_stateLock)
+                    if (isPlaying)
                     {
-                        if (ReferenceEquals(_playback, p))
+                        // Only trust the live DryWetMidi clock while the playback
+                        // is actually running. When stopped/paused the clock can
+                        // still report a stale position, and writing it back into
+                        // _lastKnownPosition would resurrect a stopped timer
+                        // (Stop zeroes _lastKnownPosition; a late snapshot must
+                        // not overwrite that zero with an old position).
+                        currentPos = p.GetCurrentTime<MetricTimeSpan>();
+                        lock (_stateLock)
                         {
-                            _lastKnownPosition = currentPos;
+                            if (ReferenceEquals(_playback, p))
+                            {
+                                _lastKnownPosition = currentPos;
+                            }
                         }
                     }
                 }
@@ -2032,7 +2196,8 @@ namespace PSS790Player.Core
                 IsPlaying = isPlaying,
                 IsPaused = !isPlaying && !hasFinished && currentPos.TotalMilliseconds > 0,
                 CurrentTime = currentPos,
-                TotalTime = totalDuration
+                TotalTime = totalDuration,
+                StopGeneration = Volatile.Read(ref _stopEpoch)
             };
         }
 

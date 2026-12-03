@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.7] - 2026-12-03
+
+### Fixed
+- **Stop Button Actually Stops The Song**: Stop could occasionally fail to stop playback. Root causes: the transport only waited 100 ms for DryWetMidi to stop before calling `MoveToStart()`, which can race a still-running playback and let the song keep playing; and the PSS-680 full Note-Off panic sweep (~1,300 events) ran on every first Stop, blocking the single-writer transport actor for ~0.6 s. Stop now waits authoritatively (up to ~500 ms, retry once, then detaches and disposes a playback that still will not stop), and the PSS-680 sweep runs only on a repeat Stop — the first Stop arms it. A new lock-free `MidiPlayer.RequestStop()` also silences output immediately, without waiting for the actor queue.
+- **Playback Timer Going Out Of Sync**: `CaptureStateSnapshot()` queried the DryWetMidi clock even when playback was stopped/paused and wrote the stale position back, so a late state snapshot after Stop could resurrect `IsPlaying=true` and an old position in the UI. Snapshots now only read the live clock while playing; when stopped/paused they report the last known position. `PlaybackCoordinator` also drops stale "still playing" snapshots whose stop generation predates the latest Stop, or that arrive while a user-requested stop stands. Added 5 regression tests (`StopButtonRegressionTests.cs`).
+- **WebView2 ProcessFailed Auto-Recovery Restored**: CHANGELOG 2.8.3 claimed WebView2 renderer-crash auto-recovery, but no `ProcessFailed` subscription existed in `MainWindow.xaml.cs`. Re-added it: renderer/GPU/utility process failures are logged via `App.WriteCrashLog` and the WebUI reloads automatically. Browser accelerator keys (F5/Ctrl+R) and the default context menu are now disabled so they cannot interrupt live MIDI streaming.
+- **PSS-680 Polyphony Guard Verified**: checked the 680 call sites — the guard correctly uses the 12-voice `Pss680Constants.PolyphonyMode99` limit, not the 22-voice PSS-790 default. No change needed.
+
+### Added
+- **CI Workflow**: new `.github/workflows/ci.yml` runs `dotnet test -c Release` on `windows-latest` for pushes and pull requests to `main` — previously tests only ran at release-tag time, so a broken change could merge silently.
+- **Dependabot & SDK Pin**: added `.github/dependabot.yml` (NuGet + GitHub Actions, weekly) and `global.json` pinning the .NET 8 SDK.
+- **Single Source Of Truth For Version**: new `Core/AppVersion.Current` reads the version from the assembly at runtime; the About modal and header now use it instead of hardcoded literals, and `scripts/release.ps1` now bumps the `index.html` cache-bust as well as the csproj and README badge.
+
+### Fixed
+- **Stale Version / Test Numbers**: README Tests badge 275 → 281 and build-section count 267 → 281 (276 existing + 5 new Stop regression tests); `SECURITY.md` supported version 2.6.x → 3.1.x; `wwwroot/index.html` cache-bust `?v=3.1.3` → `?v=3.1.7`; `generate_release_notes.ps1` default `v2.4.0` → `v3.1.7`.
+
 ## [3.1.6] - 2026-11-28
 
 ### Fixed
