@@ -65,7 +65,7 @@ jobs:
           & .github/scripts/generate_release_notes.ps1 -RefName "${{ github.ref_name }}"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
           name: "Yamaha PortaSound Studio ${{ github.ref_name }}"
